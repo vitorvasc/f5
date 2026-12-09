@@ -1,5 +1,6 @@
 import { toastManager } from "../ui/toast";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { PrQueueActionScopeContext } from "./prQueueActionScope";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Schema from "effect/Schema";
 import type { ForgeMutationPayload, ForgeOperation, TrackedPullRequest } from "@t3tools/contracts";
@@ -30,6 +31,7 @@ export function ForgeOperationPanel({
   onResolved?: ((operation: ForgeOperation | null) => void) | undefined;
 }) {
   const client = useQueryClient();
+  const scope = useContext(PrQueueActionScopeContext);
   const generation = getPrHubAccountGeneration();
   const [operationId, setOperationId] = useLocalStorage(
     JSON.stringify([
@@ -70,10 +72,14 @@ export function ForgeOperationPanel({
   }, [active, busy, onPendingChange]);
   useEffect(() => () => onPendingChange?.(false), [onPendingChange]);
   async function run(action: () => Promise<ForgeOperation>, id = operationId) {
+    if (scope && !scope.isValid()) return;
+    const finish = scope?.startWork();
     setBusy(true);
     setError(null);
     try {
+      scope?.assertValid();
       const value = await action();
+      scope?.assertValid();
       setOperation(value);
       if (recoveryOnly && !["prepared", "running", "outcome_unknown"].includes(value.status))
         onResolved?.(value);
@@ -85,9 +91,15 @@ export function ForgeOperationPanel({
         await client.invalidateQueries({ queryKey: ["prHub"] });
       }
     } catch (cause) {
+      try {
+        scope?.assertValid();
+      } catch {
+        return;
+      }
       setError(cause instanceof Error ? cause.message : "The operation could not be confirmed.");
       await query.refetch();
     } finally {
+      finish?.();
       setBusy(false);
     }
   }

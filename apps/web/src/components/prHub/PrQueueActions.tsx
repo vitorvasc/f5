@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type {
   PrHubAdvisory,
   PullRequestKey,
@@ -7,6 +7,11 @@ import type {
 } from "@t3tools/contracts";
 
 import { prQuickActions } from "../../lib/prQuickActions";
+import { getPrHubAccountSnapshot } from "../../lib/prHubAccount";
+import { toastManager } from "../ui/toast";
+import type { PrQueueTab } from "./prQueueSearch";
+import { createPrQueueActionScope, PrQueueActionScopeContext } from "./prQueueActionScope";
+import { prQueueActionModel, samePrQueueCommand, type PrQueueCommand } from "./prQueueActionModel";
 import { PrActionDialogs } from "./PrActionDialogs";
 import {
   prPageActionAvailability,
@@ -24,6 +29,7 @@ export type PrQueueActionKind =
   | "ignore"
   | "forge"
   | "close"
+  | "rerun_checks"
   | "reopen";
 
 /** An action asked for outside the host: a row button, or a key press. */
@@ -31,6 +37,8 @@ export interface PrQueueActionRequest {
   readonly id: number;
   readonly key: PullRequestKey;
   readonly kind: PrQueueActionKind;
+  readonly command?: PrQueueCommand;
+  readonly account: ReturnType<typeof getPrHubAccountSnapshot>;
 }
 
 export interface PrQueueActionState {
@@ -42,6 +50,8 @@ export interface PrQueueActionState {
   readonly canReopen: boolean;
   readonly isOpeningInF5: boolean;
   readonly run: (kind: PrQueueActionKind) => void;
+  readonly descriptors: ReturnType<typeof prQueueActionModel>;
+  readonly dispatch: (command: PrQueueCommand) => void;
 }
 
 /**
@@ -56,7 +66,9 @@ export function PrQueueActionHost({
   request,
   onRequestHandled,
   onBusyChange,
-  onReview,
+  onTransientChange,
+  onOpenPage,
+  onLaunch,
   onOpenThread,
   children,
 }: {
@@ -66,14 +78,26 @@ export function PrQueueActionHost({
   request: PrQueueActionRequest | null;
   onRequestHandled: () => void;
   /** Whether a dialog is open or an action is running; the owner keeps the host mounted. */
-  onBusyChange?: ((busy: boolean) => void) | undefined;
-  /** Opens the pull request's files to review. */
-  onReview: (key: PullRequestKey) => void;
+  onBusyChange?: ((busy: boolean, requestId: number) => void) | undefined;
+  onTransientChange?: (value: { isOpeningInF5: boolean; isIgnoring: boolean }) => void;
+  onOpenPage: (key: PullRequestKey, tab?: PrQueueTab) => void;
+  onLaunch?: (command: PrQueueCommand | PrQueueActionKind) => void;
   onOpenThread: (threadId: ThreadId) => void;
   children?: ((state: PrQueueActionState) => ReactNode) | undefined;
 }) {
+  const scope = useRef(createPrQueueActionScope()).current;
+  const pendingWork = useSyncExternalStore(
+    scope.subscribe,
+    scope.getPendingWork,
+    scope.getPendingWork,
+  );
+  useEffect(() => {
+    scope.activate();
+    return () => scope.invalidate();
+  }, [scope]);
   const { flags, handlers, dialogProps } = usePrActions(pr, {
     advisory,
+    scope,
     onThreadCreated: onOpenThread,
   });
   const primary = prRowPrimaryAction(pr, { runningThreadId });
@@ -81,12 +105,46 @@ export function PrQueueActionHost({
   const canMerge = prPageActionAvailability(pr).canMerge;
   const canClose = quick.includes("close");
   const canReopen = quick.includes("reopen");
+  const descriptors = prQueueActionModel(pr, advisory, runningThreadId, {
+    isOpeningInF5: dialogProps.isOpeningInF5,
+    isIgnoring: flags.isIgnoring,
+  });
+  useEffect(() => {
+    onTransientChange?.({ isOpeningInF5: dialogProps.isOpeningInF5, isIgnoring: flags.isIgnoring });
+  }, [dialogProps.isOpeningInF5, flags.isIgnoring, onTransientChange]);
+  const dispatch = (command: PrQueueCommand) => {
+    if (!scope.isValid()) return;
+    if (!descriptors.some((item) => !item.disabled && samePrQueueCommand(item.command, command))) {
+      toastManager.add({
+        type: "info",
+        title: "This pull request changed",
+        description: "Nothing was done. Open its actions again.",
+      });
+      return;
+    }
+    switch (command.kind) {
+      case "open":
+        onOpenPage?.(pr.key);
+        return;
+      case "open_in_f5":
+        handlers.onOpenInF5();
+        return;
+      case "unsnooze":
+        handlers.onUnsnooze();
+        return;
+      case "restore":
+        handlers.onRestore();
+        return;
+      default:
+        run(command.kind);
+    }
+  };
 
   const run = (kind: PrQueueActionKind) => {
     const step = kind === "primary" ? primary?.kind : kind;
     switch (step) {
       case "review":
-        onReview(pr.key);
+        onOpenPage(pr.key, "files");
         break;
       case "fix_ci":
         handlers.onFixCi();
@@ -103,6 +161,9 @@ export function PrQueueActionHost({
         break;
       case "mark_ready":
         handlers.onMarkReady();
+        break;
+      case "rerun_checks":
+        handlers.onRerunChecks();
         break;
       case "open_thread":
         if (primary?.threadId) onOpenThread(primary.threadId);
@@ -131,23 +192,29 @@ export function PrQueueActionHost({
   };
 
   const busy =
+    pendingWork > 0 ||
     dialogProps.pendingAction !== null ||
     dialogProps.isRunning ||
     dialogProps.isOpeningInF5 ||
+    dialogProps.isPreparingMerge ||
+    flags.isIgnoring ||
     Boolean(dialogProps.candidatePicker);
+  const [acknowledged, setAcknowledged] = useState<number | null>(null);
   useEffect(() => {
-    onBusyChange?.(busy);
-  }, [busy, onBusyChange]);
-  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
-
+    if (acknowledged !== null) onBusyChange?.(busy, acknowledged);
+  }, [busy, onBusyChange, acknowledged]);
   const handled = useRef<number | null>(null);
   const runRef = useRef(run);
   runRef.current = run;
   useEffect(() => {
     if (!request || request.key !== pr.key || handled.current === request.id) return;
+    if (request.account !== getPrHubAccountSnapshot() || !scope.isValid()) return;
     handled.current = request.id;
     onRequestHandled();
-    runRef.current(request.kind);
+    if (request.command) dispatch(request.command);
+    else runRef.current(request.kind);
+    // A second committed render reports idle for commands that retain no work.
+    setAcknowledged(request.id);
   }, [request, pr.key, onRequestHandled]);
 
   return (
@@ -160,9 +227,23 @@ export function PrQueueActionHost({
         canClose,
         canReopen,
         isOpeningInF5: dialogProps.isOpeningInF5,
-        run,
+        run: (kind) => {
+          if (scope.isValid()) {
+            if (onLaunch) onLaunch(kind);
+            else run(kind);
+          }
+        },
+        descriptors,
+        dispatch: (command) => {
+          if (scope.isValid()) {
+            if (onLaunch) onLaunch(command);
+            else dispatch(command);
+          }
+        },
       })}
-      <PrActionDialogs {...dialogProps} />
+      <PrQueueActionScopeContext value={scope}>
+        <PrActionDialogs {...dialogProps} />
+      </PrQueueActionScopeContext>
     </>
   );
 }

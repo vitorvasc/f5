@@ -7,6 +7,9 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
+import { useStableCallback } from "../../hooks/useStableCallback";
+import { openExternalHttps } from "./prHubPresentation";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
@@ -35,6 +38,17 @@ import {
 } from "../../lib/prHubAccount";
 import type { PrSavedViewSetting } from "../../lib/prSavedViews";
 import { ensureNativeApi } from "../../nativeApi";
+import { isElectron } from "../../env";
+import { showContextMenuFallback } from "../../contextMenuFallback";
+import { getPrHubAccountSnapshot, usePrHubAccountSnapshot } from "../../lib/prHubAccount";
+import { prHubAdvisoriesQueryOptions } from "../../lib/prHubReactQuery";
+import { getRunningPrThread } from "./PrQueueTable";
+import type { PrQueueCommand } from "./prQueueActionModel";
+import {
+  prQueueActionModel,
+  prQueueContextMenuItems,
+  samePrQueueCommand,
+} from "./prQueueActionModel";
 import { AppTitlebar } from "../AppTitlebar";
 import { Button } from "../ui/button";
 import {
@@ -298,6 +312,7 @@ export function PrQueueView({
 }) {
   const { settings, updateSettings } = useAppSettings();
   const queryClient = useQueryClient();
+  const account = usePrHubAccountSnapshot();
   // List pages carry each row's linked threads, and a row offers "Open thread" instead of
   // starting another agent only once it has them. A thread created from here is a new
   // link that no PR Hub event announces, so the lists are re-read on the way out.
@@ -374,15 +389,32 @@ export function PrQueueView({
   // A confirmation or an operation in progress outlives its row. A refresh can move the pull
   // request to another section, or out of the loaded rows, while its dialog is open; the
   // dialogs then keep the copy they were opened with instead of closing.
-  const [hostBusy, setHostBusy] = useState(false);
-  const heldPr = useRef<TrackedPullRequest | null>(null);
-  if (activePr) heldPr.current = activePr;
-  const hostPr = activePr ?? (hostBusy ? heldPr.current : null);
-  // A request is for the pull request on screen. One that found no host because that pull
-  // request was still loading is dropped, not left to open a dialog when it arrives.
+  const [owner, setOwner] = useState<{ pr: TrackedPullRequest; account: typeof account } | null>(
+    null,
+  );
+  const ownerPr = owner?.account === account ? owner.pr : null;
+  const reserved = useRef<{ account: typeof account; id: number } | null>(null);
+  const [peekContainer, setPeekContainer] = useState<HTMLDivElement | null>(null);
+  const transient = useRef(new Map<string, { isOpeningInF5: boolean; isIgnoring: boolean }>());
   useEffect(() => {
-    if (request && request.key === cursorKey && !hostPr) setRequest(null);
-  }, [request, cursorKey, hostPr]);
+    transient.current.clear();
+    if (reserved.current?.account !== account) {
+      reserved.current = null;
+      setOwner(null);
+      setRequest(null);
+      setBulkMerge(null);
+    }
+  }, [account]);
+  const reportBusy = useStableCallback((busy: boolean, id: number) => {
+    if (
+      !busy &&
+      reserved.current?.id === id &&
+      reserved.current.account === getPrHubAccountSnapshot()
+    ) {
+      reserved.current = null;
+      setOwner(null);
+    }
+  });
   const { advisory, isAnalyzing, analyze } = usePrAdvisory(
     openKey ? (queue.openPr?.key ?? null) : null,
   );
@@ -419,13 +451,149 @@ export function PrQueueView({
     else setLocalCursor(next);
   };
   const requestAction = (pr: TrackedPullRequest, kind: PrQueueActionKind) => {
+    if (!launch(pr, kind)) return;
     if (pr.key !== cursorKey) {
       if (openKey) patch({ pr: pr.key }, true);
       else setLocalCursor(pr.key);
     }
-    requestId.current += 1;
-    setRequest({ id: requestId.current, key: pr.key, kind });
   };
+  const launch = useStableCallback(
+    (pr: TrackedPullRequest, command: PrQueueCommand | PrQueueActionKind) => {
+      const snapshot = getPrHubAccountSnapshot();
+      if (snapshot !== account) return false;
+      if (reserved.current?.account === snapshot) {
+        toastManager.add({ type: "info", title: "Wait for the current PR action to finish" });
+        return false;
+      }
+      requestId.current += 1;
+      reserved.current = { account: snapshot, id: requestId.current };
+      if (command === "forge" || (typeof command !== "string" && command.kind === "forge")) {
+        const id = requestId.current;
+        void openExternalHttps(pr.url, "pull request")
+          .catch((error: unknown) => {
+            toastManager.add({
+              type: "error",
+              title: "Could not open pull request",
+              description: error instanceof Error ? error.message : String(error),
+            });
+          })
+          .finally(() => reportBusy(false, id));
+        return true;
+      }
+      setOwner({ pr, account: snapshot });
+      setRequest({
+        account: snapshot,
+        id: requestId.current,
+        key: pr.key,
+        kind: typeof command === "string" ? command : "primary",
+        ...(typeof command === "string" ? {} : { command }),
+      });
+      return true;
+    },
+  );
+  const menuRevision = JSON.stringify([prQueueFilters(search), search.status]);
+  const popup = useRef(0);
+  const popupAbort = useRef<AbortController | null>(null);
+  const popupTarget = useRef<PullRequestKey | null>(null);
+  const menuLatest = useRef({
+    rows,
+    stale: queue.isStale,
+    menuRevision,
+    advisory,
+    openPr: openKey ? queue.openPr : null,
+    showPage,
+    links: queue.threadLinks,
+  });
+  menuLatest.current = {
+    rows,
+    stale: queue.isStale,
+    menuRevision,
+    advisory,
+    openPr: openKey ? queue.openPr : null,
+    showPage,
+    links: queue.threadLinks,
+  };
+  useEffect(() => {
+    if (popupTarget.current && !rows.some((row) => row.key === popupTarget.current)) {
+      popup.current += 1;
+      popupAbort.current?.abort();
+      popupTarget.current = null;
+    }
+  }, [rows]);
+  useEffect(
+    () => () => {
+      popup.current += 1;
+      popupAbort.current?.abort();
+    },
+    [menuRevision, account, showPage],
+  );
+  const rowContextMenu = useStableCallback(
+    async (key: PullRequestKey, position: { x: number; y: number }) => {
+      if (account !== getPrHubAccountSnapshot()) return;
+      const pr = menuLatest.current.rows.find((row) => row.key === key);
+      if (!pr || menuLatest.current.stale || menuLatest.current.showPage) return;
+      const revision = menuLatest.current.menuRevision;
+      const token = ++popup.current;
+      popupTarget.current = key;
+      popupAbort.current?.abort();
+      const controller = new AbortController();
+      popupAbort.current = controller;
+      const snapshot = getPrHubAccountSnapshot();
+      const getAdvisory = (target: PullRequestKey) =>
+        target === menuLatest.current.openPr?.key
+          ? menuLatest.current.advisory
+          : queryClient
+              .getQueryData(prHubAdvisoriesQueryOptions([target]).queryKey)
+              ?.advisories.find((item) => item.key === target);
+      const actions = prQueueActionModel(
+        pr,
+        getAdvisory(key),
+        getRunningPrThread(queue.threadLinks.get(key)),
+        transient.current.get(key),
+      );
+      try {
+        const items = prQueueContextMenuItems(actions);
+        const id = await (isElectron
+          ? ensureNativeApi().contextMenu.show(items, position)
+          : showContextMenuFallback(items, position, controller.signal));
+        if (
+          token !== popup.current ||
+          snapshot !== getPrHubAccountSnapshot() ||
+          menuLatest.current.stale ||
+          menuLatest.current.showPage ||
+          revision !== menuLatest.current.menuRevision
+        )
+          return;
+        const action = actions.find((item) => item.id === id && !item.disabled);
+        if (!action) return;
+        const current = menuLatest.current.rows.find((row) => row.key === key);
+        if (!current) return;
+        if (
+          !prQueueActionModel(
+            current,
+            getAdvisory(key),
+            getRunningPrThread(menuLatest.current.links.get(key)),
+            transient.current.get(key),
+          ).some((item) => !item.disabled && samePrQueueCommand(item.command, action.command))
+        ) {
+          toastManager.add({
+            type: "info",
+            title: "This pull request changed",
+            description: "Nothing was done. Open its actions again.",
+          });
+          return;
+        }
+        launch(current, action.command);
+      } catch (error) {
+        if (token === popup.current)
+          toastManager.add({
+            type: "error",
+            title: "Could not open pull request actions",
+            description: error instanceof Error ? error.message : String(error),
+          });
+      }
+    },
+  );
   const toggleSection = (section: PrHubSection) => {
     const next = { ...collapse, [section]: !prQueueCollapsed(collapse, section) };
     setCollapse(next);
@@ -592,6 +760,7 @@ export function PrQueueView({
           onToggleSelected={toggleSelected}
           onSelectAll={selectAll}
           onAction={requestAction}
+          onRowContextMenu={rowContextMenu}
           onOpenThread={onOpenThread}
           onToggleSection={toggleSection}
         />
@@ -675,21 +844,35 @@ export function PrQueueView({
   }
 
   const host = (children?: Parameters<typeof PrQueueActionHost>[0]["children"]) =>
-    hostPr ? (
+    [
+      ...new Map(
+        [activePr, ownerPr]
+          .filter((pr): pr is TrackedPullRequest => pr !== null)
+          .map((pr) => [pr.key, rows.find((row) => row.key === pr.key) ?? pr]),
+      ).values(),
+    ].map((pr) => (
       <PrQueueActionHost
-        key={hostPr.key}
-        pr={hostPr}
-        advisory={advisory}
-        runningThreadId={runningThreadId}
-        request={request}
+        key={JSON.stringify([account, pr.key])}
+        pr={pr}
+        advisory={
+          openKey && pr.key === queue.openPr?.key
+            ? advisory
+            : queryClient
+                .getQueryData(prHubAdvisoriesQueryOptions([pr.key]).queryKey)
+                ?.advisories.find((item) => item.key === pr.key)
+        }
+        runningThreadId={getRunningPrThread(queue.threadLinks.get(pr.key))}
+        request={request?.account === account && request?.key === pr.key ? request : null}
         onRequestHandled={clearRequest}
-        onBusyChange={setHostBusy}
-        onReview={(key) => openPage(key, "files")}
+        onBusyChange={reportBusy}
+        onTransientChange={(value) => transient.current.set(pr.key, value)}
+        onLaunch={(command) => launch(pr, command)}
+        onOpenPage={openPage}
         onOpenThread={onOpenThread}
       >
-        {children}
+        {pr.key === activePr?.key ? children : undefined}
       </PrQueueActionHost>
-    ) : null;
+    ));
   const position = cursorKey ? rowKeys.indexOf(cursorKey) : -1;
   const reference = queue.openPr
     ? `${queue.openPr.repository.nameWithOwner}#${queue.openPr.number}`
@@ -759,7 +942,6 @@ export function PrQueueView({
               onStep={moveCursor}
               onOpenThread={onOpenThread}
             />
-            {host()}
           </>
         ) : (
           <>
@@ -790,7 +972,17 @@ export function PrQueueView({
                   <PrQueueBulkBar
                     selected={rows.filter((pr) => selectedKeys.has(pr.key))}
                     onClear={clearSelection}
-                    onMerge={setBulkMerge}
+                    onMerge={(plan) => {
+                      if (reserved.current?.account === getPrHubAccountSnapshot())
+                        toastManager.add({
+                          type: "info",
+                          title: "Wait for the current PR action to finish",
+                        });
+                      else {
+                        reserved.current = { account: getPrHubAccountSnapshot(), id: -1 };
+                        setBulkMerge(plan);
+                      }
+                    }}
                   />
                 ) : null}
                 {bulkMerge ? (
@@ -798,24 +990,13 @@ export function PrQueueView({
                     plan={bulkMerge}
                     onClose={(merged) => {
                       setBulkMerge(null);
+                      if (reserved.current?.id === -1) reserved.current = null;
                       if (merged > 0) clearSelection();
                     }}
                   />
                 ) : null}
               </main>
-              {host((actions) =>
-                peekOpen && activePr ? (
-                  <PrQueuePeek
-                    pr={activePr}
-                    links={queue.threadLinks.get(activePr.key)}
-                    actions={actions}
-                    now={now}
-                    onClose={closePeek}
-                    onOpenPage={(tab, editReviewers) => openPage(activePr.key, tab, editReviewers)}
-                    onOpenThread={onOpenThread}
-                  />
-                ) : null,
-              )}
+              <div ref={setPeekContainer} className="contents" />
               {peekOpen && !activePr ? (
                 <aside
                   aria-label="Pull request"
@@ -840,6 +1021,22 @@ export function PrQueueView({
               ) : null}
             </div>
           </>
+        )}
+        {host((actions) =>
+          peekOpen && activePr && peekContainer
+            ? createPortal(
+                <PrQueuePeek
+                  pr={activePr}
+                  links={queue.threadLinks.get(activePr.key)}
+                  actions={actions}
+                  now={now}
+                  onClose={closePeek}
+                  onOpenPage={(tab, edit) => openPage(activePr.key, tab, edit)}
+                  onOpenThread={onOpenThread}
+                />,
+                peekContainer,
+              )
+            : null,
         )}
       </div>
     </TooltipProvider>

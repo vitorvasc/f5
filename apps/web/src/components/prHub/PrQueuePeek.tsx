@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArchiveIcon,
@@ -67,7 +67,19 @@ export function PrQueuePeek({
   usePrMarkSeen(pr);
   const dwelled = useDwell(pr.key, DETAIL_DWELL_MS);
   const detail = useQuery({ ...prHubDetailQueryOptions(pr.key), enabled: dwelled });
-  const { flags, handlers, primary } = actions;
+  const { flags } = actions;
+  const icons: Record<string, ComponentType> = {
+    open: Maximize2Icon,
+    snooze: PauseIcon,
+    unsnooze: PlayIcon,
+    merge: GitMergeIcon,
+    forge: ExternalLinkIcon,
+    open_in_f5: SquareArrowOutUpRightIcon,
+    close: CircleSlashIcon,
+    reopen: RotateCcwIcon,
+    restore: ArchiveRestoreIcon,
+    ignore: ArchiveIcon,
+  };
   const body = detail.data?.detail.body.trim();
   // The excerpt fades out only when the description is longer than the space it gets.
   const excerptRef = useRef<HTMLDivElement | null>(null);
@@ -119,24 +131,24 @@ export function PrQueuePeek({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {primary ? (
-            <Button
-              size="sm"
-              disabled={actions.isOpeningInF5}
-              onClick={() => actions.run("primary")}
-            >
-              {primary.label}
-            </Button>
-          ) : null}
-          <Button size="sm" variant="outline" onClick={() => onOpenPage()}>
-            <Maximize2Icon /> Open <Kbd>↵</Kbd>
-          </Button>
-          {flags.isOpen && !flags.isIgnored ? (
-            <Button size="sm" variant="outline" onClick={() => actions.run("snooze")}>
-              {flags.isSnoozed ? <PlayIcon /> : <PauseIcon />}
-              {flags.isSnoozed ? "Unsnooze" : "Snooze"}
-            </Button>
-          ) : null}
+          {actions.descriptors
+            .filter((item) => item.group === "header")
+            .map((item) => {
+              const Icon = icons[item.id];
+              return (
+                <Button
+                  key={item.id}
+                  size="sm"
+                  variant={item.id === "primary" ? "default" : "outline"}
+                  disabled={item.disabled}
+                  onClick={() => actions.dispatch(item.command)}
+                >
+                  {Icon ? <Icon /> : null}
+                  {item.label}
+                  {item.id === "open" ? <Kbd>↵</Kbd> : null}
+                </Button>
+              );
+            })}
           <Menu>
             <MenuTrigger
               render={<Button aria-label="More actions" size="icon-sm" variant="outline" />}
@@ -144,42 +156,21 @@ export function PrQueuePeek({
               <EllipsisIcon aria-hidden="true" />
             </MenuTrigger>
             <MenuPopup align="end" className="min-w-48">
-              {actions.canMerge && primary?.kind !== "merge" ? (
-                <MenuItem onClick={() => actions.run("merge")}>
-                  <GitMergeIcon /> Merge…
-                </MenuItem>
-              ) : null}
-              <MenuItem onClick={handlers.onOpenGitHub}>
-                <ExternalLinkIcon /> Open on {pr.provider === "github" ? "GitHub" : "the forge"}
-              </MenuItem>
-              {flags.isOpen ? (
-                <MenuItem disabled={actions.isOpeningInF5} onClick={handlers.onOpenInF5}>
-                  <SquareArrowOutUpRightIcon /> Open in F5
-                </MenuItem>
-              ) : null}
-              {actions.canClose ? (
-                <MenuItem onClick={() => actions.run("close")}>
-                  <CircleSlashIcon /> Close…
-                </MenuItem>
-              ) : null}
-              {actions.canReopen ? (
-                <MenuItem onClick={() => actions.run("reopen")}>
-                  <RotateCcwIcon /> Reopen…
-                </MenuItem>
-              ) : null}
-              {flags.isIgnored ? (
-                <MenuItem onClick={() => actions.run("ignore")}>
-                  <ArchiveRestoreIcon /> Restore to the queue
-                </MenuItem>
-              ) : flags.isOpen ? (
-                <MenuItem
-                  variant="destructive"
-                  disabled={flags.isIgnoring}
-                  onClick={() => actions.run("ignore")}
-                >
-                  <ArchiveIcon /> Ignore
-                </MenuItem>
-              ) : null}
+              {actions.descriptors
+                .filter((item) => item.group === "overflow")
+                .map((item) => {
+                  const Icon = icons[item.id];
+                  return (
+                    <MenuItem
+                      key={item.id}
+                      disabled={item.disabled}
+                      variant={item.destructive ? "destructive" : "default"}
+                      onClick={() => actions.dispatch(item.command)}
+                    >
+                      {Icon ? <Icon /> : null} {item.label}
+                    </MenuItem>
+                  );
+                })}
             </MenuPopup>
           </Menu>
         </div>
@@ -192,7 +183,7 @@ export function PrQueuePeek({
             onAction={(kind) => {
               if (kind === "update_branch" || kind === "resolve_conflicts" || kind === "fix_ci")
                 actions.run(kind);
-              else if (kind === "rerun_checks") handlers.onRerunChecks();
+              else if (kind === "rerun_checks") actions.run("rerun_checks");
               else if (kind === "view_checks") onOpenPage("checks");
               else if (kind === "view_threads") onOpenPage("threads");
               else onOpenPage("overview", true);

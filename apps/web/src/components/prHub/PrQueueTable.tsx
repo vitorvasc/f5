@@ -80,6 +80,15 @@ export function useRunningPrThread(links: readonly PrHubThreadLink[] | undefined
   });
 }
 
+export function getRunningPrThread(links: readonly PrHubThreadLink[] | undefined): ThreadId | null {
+  const state = useStore.getState();
+  for (const link of links ?? []) {
+    const status = selectThreadById(state, link.threadId)?.session?.status;
+    if (status === "running" || status === "connecting") return link.threadId;
+  }
+  return null;
+}
+
 export function PrThreadChip({
   link,
   onOpen,
@@ -434,6 +443,7 @@ export function PrQueueTable({
   onAction,
   onOpenThread,
   onToggleSection,
+  onRowContextMenu,
 }: {
   groups: readonly PrQueueGroup[];
   threadLinks: ReadonlyMap<string, readonly PrHubThreadLink[]>;
@@ -452,10 +462,18 @@ export function PrQueueTable({
   onToggleSelected: (key: PullRequestKey, range: boolean) => void;
   onSelectAll: (keys: readonly PullRequestKey[], on: boolean) => void;
   onAction: (pr: TrackedPullRequest, kind: PrQueueActionKind) => void;
+  onRowContextMenu?: (key: PullRequestKey, position: { x: number; y: number }) => void;
   onOpenThread: (threadId: ThreadId) => void;
   onToggleSection: (section: PrHubSection) => void;
 }) {
   const selected = selectedKeys ?? NO_SELECTION;
+  const gesture = useRef<{
+    key: string;
+    focus: EventTarget | null;
+    row: HTMLElement;
+    cursor: PullRequestKey | null;
+  } | null>(null);
+  const keyboardContext = useRef(false);
   const isSelecting = selected.size > 0;
   const items = itemsOf(groups);
   const virtualize = items.length > VIRTUALIZE_THRESHOLD;
@@ -567,12 +585,72 @@ export function PrQueueTable({
       </div>
       <div
         role="listbox"
+        onPointerDownCapture={() => {
+          keyboardContext.current = false;
+          gesture.current = null;
+        }}
+        onKeyDown={(event) => {
+          if (
+            event.nativeEvent.isComposing ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            !(event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
+          )
+            return;
+          const target = event.target as HTMLElement;
+          const row =
+            target.closest<HTMLElement>("[data-pr-key]") ??
+            (target === event.currentTarget && cursorKey
+              ? document.getElementById(prQueueRowId(cursorKey))
+              : null);
+          if (!row || !event.currentTarget.contains(row)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          keyboardContext.current = true;
+          if (!event.repeat)
+            gesture.current = { key: event.key, focus: event.target, row, cursor: cursorKey };
+        }}
+        onKeyUp={(event) => {
+          const pending = gesture.current;
+          if (!pending || event.key !== pending.key) return;
+          gesture.current = null;
+          event.preventDefault();
+          event.stopPropagation();
+          if (
+            document.activeElement !== pending.focus ||
+            cursorKey !== pending.cursor ||
+            !pending.row.isConnected
+          )
+            return;
+          const rect = pending.row.getBoundingClientRect();
+          onRowContextMenu?.(pending.row.dataset.prKey as PullRequestKey, {
+            x: rect.left,
+            y: rect.bottom,
+          });
+        }}
+        onContextMenu={(event) => {
+          if (keyboardContext.current) {
+            event.preventDefault();
+            return;
+          }
+          const row = (event.target as Element).closest<HTMLElement>("[data-pr-key]");
+          if (!row || !event.currentTarget.contains(row)) return;
+          event.preventDefault();
+          onRowContextMenu?.(row.dataset.prKey as PullRequestKey, {
+            x: event.clientX,
+            y: event.clientY,
+          });
+        }}
         aria-label="Pull requests"
         // The keys move a cursor, not the focus. Focusable with the cursor row as its active
         // descendant, the list announces that row to a screen reader as it moves.
         tabIndex={0}
         onFocus={(event) => setListFocused(event.target === event.currentTarget)}
-        onBlur={() => setListFocused(false)}
+        onBlur={() => {
+          setListFocused(false);
+          gesture.current = null;
+        }}
         aria-activedescendant={cursorKey ? prQueueRowId(cursorKey) : undefined}
         className={cn(
           "min-h-0 flex-1 outline-none transition-opacity focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",

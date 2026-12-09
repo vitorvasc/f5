@@ -6,6 +6,11 @@ import {
 } from "@t3tools/contracts";
 import { forgeCapabilitiesFor } from "@t3tools/shared/forgeCapabilities";
 import { describe, expect, it } from "vitest";
+import {
+  prQueueActionModel,
+  prQueueContextMenuItems,
+  samePrQueueCommand,
+} from "./prQueueActionModel";
 
 import {
   isPrUnread,
@@ -73,6 +78,55 @@ function makePr(overrides: Partial<TrackedPullRequest> = {}): TrackedPullRequest
 }
 
 const theirs = { roles: [], author: "someone" } as const;
+
+describe("queue action projection", () => {
+  it("does not capture an F5 intent for Review or Merge", () => {
+    for (const pr of [
+      makePr({ roles: ["review_requested"], viewerReviewRequested: true }),
+      makePr({ attentionState: "ready_to_merge", reviewDecision: "approved" }),
+    ]) {
+      const primary = prQueueActionModel(pr, undefined, null).find((item) => item.id === "primary");
+      expect(primary).toBeDefined();
+      expect(primary?.command).not.toHaveProperty("intent");
+    }
+  });
+  it.each(["open", "closed", "merged"] as const)("projects %s actions", (state) => {
+    const actions = prQueueActionModel(makePr({ state }), undefined, null);
+    expect(actions.some((item) => item.id === "open")).toBe(true);
+    expect(actions.some((item) => item.id === "forge")).toBe(true);
+    expect(actions.some((item) => item.id === "snooze")).toBe(state === "open");
+    expect(actions.some((item) => item.id === "open_in_f5")).toBe(state === "open");
+  });
+  it("uses explicit reverse commands and separates destructive Ignore", () => {
+    const ignored = prQueueActionModel(
+      makePr({ ignoredAt: "2026-12-01T00:00:00Z" }),
+      undefined,
+      null,
+    );
+    expect(ignored.find((item) => item.id === "restore")?.command.kind).toBe("restore");
+    expect(ignored.some((item) => item.id === "snooze")).toBe(false);
+    const items = prQueueContextMenuItems(prQueueActionModel(makePr(), undefined, null));
+    expect(items.find((item) => item.id === "ignore")).toMatchObject({
+      destructive: true,
+      separatorBefore: true,
+    });
+    expect(items.find((item) => item.id === "open")).not.toHaveProperty("disabled");
+  });
+  it("detects changed intent and thread independently of the label", () => {
+    expect(
+      samePrQueueCommand(
+        { kind: "fix_ci", intent: "investigation" },
+        { kind: "fix_ci", intent: "fix" },
+      ),
+    ).toBe(false);
+    expect(
+      samePrQueueCommand(
+        { kind: "open_thread", threadId: ThreadId.makeUnsafe("a") },
+        { kind: "open_thread", threadId: ThreadId.makeUnsafe("b") },
+      ),
+    ).toBe(false);
+  });
+});
 
 describe("prRowPrimaryAction", () => {
   const action = (overrides: Partial<TrackedPullRequest>) =>

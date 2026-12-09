@@ -1,4 +1,5 @@
 import { pickPreferredModel, isListedModel } from "@t3tools/shared/model";
+import type { PrQueueActionScope } from "./prQueueActionScope";
 import {
   DEFAULT_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
@@ -148,15 +149,19 @@ export async function readPrF5FailingChecks(
   api: Pick<NativeApi, "prHub">,
   pr: TrackedPullRequest,
   timeoutMs = FAILING_CHECKS_TIMEOUT_MS,
+  scope?: PrQueueActionScope,
 ): Promise<PrF5FailingChecks | null> {
   const read = async (): Promise<PrF5FailingChecks | null> => {
+    scope?.assertValid();
     const result = await api.prHub.getChecks({ key: pr.key, mode: "force" });
+    scope?.assertValid();
     // The run is pinned to the commit the queue shows; another commit's logs would mislead.
     if (result.headOid !== null && pr.headRefOid !== null && result.headOid !== pr.headRefOid)
       return null;
     const failing = prFailingChecks(result.checks);
     const checks = await Promise.all(
       failing.slice(0, FAILING_CHECK_LIMIT).map(async (check) => {
+        scope?.assertValid();
         const log = check.logAvailable
           ? await api.prHub.getCheckLog({ key: pr.key, checkId: check.id }).catch(() => null)
           : null;
@@ -287,7 +292,9 @@ export async function createPrF5Thread(input: {
   intent: PrF5Intent;
   preferredModel: string;
   providers: readonly ServerProvider[];
+  scope?: PrQueueActionScope | undefined;
 }): Promise<{ threadId: ThreadId; worktreePath: string }> {
+  input.scope?.assertValid();
   if (input.intent !== "open" && !input.pr.headRefOid) {
     throw new Error("Refresh PR Hub before starting: this pull request has no observed head SHA.");
   }
@@ -306,9 +313,10 @@ export async function createPrF5Thread(input: {
         ),
     // Only a run about the failing checks reads their logs.
     input.intent === "investigation"
-      ? readPrF5FailingChecks(input.api, input.pr)
+      ? readPrF5FailingChecks(input.api, input.pr, FAILING_CHECKS_TIMEOUT_MS, input.scope)
       : Promise.resolve(null),
   ]);
+  input.scope?.assertValid();
   if (preparation.status === "rejected") throw preparation.reason;
   const prepared = preparation.value;
   if (!prepared.worktreePath) {
@@ -332,6 +340,7 @@ export async function createPrF5Thread(input: {
   );
 
   if (input.intent === "open") {
+    input.scope?.assertValid();
     await input.api.orchestration.dispatchCommand({
       type: "thread.create",
       commandId: newCommandId(),
@@ -386,6 +395,7 @@ export async function createPrF5Thread(input: {
       createdAt,
     };
     // First sends go through durable admission like every other send.
+    input.scope?.assertValid();
     const submission = await input.api.nextTurnQueue.submit({
       submissionId: commandId,
       command,

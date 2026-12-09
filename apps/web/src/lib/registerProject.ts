@@ -53,7 +53,9 @@ export function registerProjectFromPath(
   cwd: string,
   title?: string,
   environmentId = "local",
+  scope?: { assertValid: () => void },
 ): Promise<Project> {
+  scope?.assertValid();
   const key = environmentId + "\0" + pathKey(cwd);
   const existing = useStore
     .getState()
@@ -83,6 +85,7 @@ export function registerProjectFromPath(
         config?.providers ?? [],
         null,
       );
+      scope?.assertValid();
       const command: OrchestrationCommand = {
         type: "project.create",
         commandId: newCommandId(),
@@ -100,6 +103,7 @@ export function registerProjectFromPath(
       } else {
         await api.orchestration.dispatchCommand(command);
       }
+      scope?.assertValid();
       return await waitForRegisteredProject(projectId, true);
     } finally {
       pendingProjectIds.delete(projectId);

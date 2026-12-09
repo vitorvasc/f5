@@ -1,4 +1,6 @@
 import { useSettings } from "../../hooks/useSettings";
+import type { PrQueueActionScope } from "./prQueueActionScope";
+import { isPrQueueActionCancelled } from "./prQueueActionScope";
 import { resolveMergeMethod } from "./mergeMethod";
 import { useAppSettings } from "../../appSettings";
 import { registerProjectFromPath, waitForRegisteredProject } from "../../lib/registerProject";
@@ -104,6 +106,7 @@ export interface PrActionDialogProps {
   candidatePicker: PrF5CandidatePicker | null;
   setCandidatePicker: (picker: PrF5CandidatePicker | null) => void;
   isOpeningInF5: boolean;
+  isPreparingMerge?: boolean;
   selectFolder: (path?: string) => Promise<void>;
   openInF5: (candidate: PrHubResolvedCheckout, intent: PrF5Intent) => Promise<void>;
 }
@@ -126,11 +129,17 @@ export function usePrActions(
   pr: TrackedPullRequest,
   options: {
     advisory?: PrHubAdvisory | undefined;
+    scope?: PrQueueActionScope;
     onThreadCreated?: ((threadId: ThreadId) => Promise<void> | void) | undefined;
   } = {},
 ): UsePrActionsResult {
   const { settings, updateSettings } = useAppSettings();
+  const assertValid = () => options.scope?.assertValid();
+  const isValid = () => !options.scope || options.scope.isValid();
+  const capturedGeneration = options.scope?.accountGeneration ?? getPrHubAccountGeneration();
+  const accountInput = options.scope ? { accountGeneration: capturedGeneration } : {};
   const mergeLookup = useRef(false);
+  const [isPreparingMerge, setIsPreparingMerge] = useState(false);
   const currentPrKey = useRef(pr.key);
   currentPrKey.current = pr.key;
   const globalMergeMethod = useSettings((settings) => settings.prHubDefaultMergeMethod);
@@ -164,11 +173,11 @@ export function usePrActions(
     let active = true;
     setMergeComparison(null);
     setMergeComparisonError(null);
-    if (pendingAction === "merge")
+    if (pendingAction === "merge" && isValid())
       void ensureNativeApi()
-        .prHub.getFiles({ key: pr.key, mode: "force" })
+        .prHub.getFiles({ key: pr.key, mode: "force", ...accountInput })
         .then((page) => {
-          if (active) {
+          if (active && isValid()) {
             if (!page.comparison)
               setMergeComparisonError("GitHub did not provide the merge comparison.");
             else setMergeComparison(page.comparison);
@@ -231,6 +240,7 @@ export function usePrActions(
   }, [pendingAction]);
 
   const runAction = async () => {
+    if (!isValid()) return;
     if (!pendingAction) return;
     setIsRunning(true);
     try {
@@ -247,11 +257,13 @@ export function usePrActions(
         if (!mergeMethod || !allowedMergeMethods.includes(mergeMethod))
           throw new Error("Refresh the PR hub to load the repository's allowed merge methods.");
         const result = await api.merge({
+          ...accountInput,
           url: pr.url,
           method: mergeMethod,
           expectedComparison: mergeComparison,
           ...(deleteBranch ? { deleteBranch: true } : {}),
         });
+        assertValid();
         actionWarning = result.actionWarning;
         const recent = Object.entries(settings.prHubLastMergeMethods)
           .filter(([key]) => key !== repositoryKey)
@@ -260,12 +272,17 @@ export function usePrActions(
           prHubLastMergeMethods: Object.fromEntries([...recent, [repositoryKey, mergeMethod]]),
         });
       } else if (pendingAction === "markReady") {
-        await api.markReady({ url: pr.url });
+        await api.markReady({ url: pr.url, ...accountInput });
       } else if (pendingAction === "reRequestReview") {
-        await api.reRequestReview({ url: pr.url, reviewers: [...reviewers] });
+        await api.reRequestReview({ url: pr.url, reviewers: [...reviewers], ...accountInput });
       } else if (pendingAction === "snooze") {
-        await api.snooze({ key: pr.key, until: new Date(snoozeUntil).toISOString() });
+        await api.snooze({
+          key: pr.key,
+          until: new Date(snoozeUntil).toISOString(),
+          ...accountInput,
+        });
       }
+      assertValid();
       toastManager.add(
         actionWarning
           ? {
@@ -278,6 +295,7 @@ export function usePrActions(
       setPendingAction(null);
       setReviewers([]);
     } catch (error) {
+      if (isPrQueueActionCancelled(error) || !isValid()) return;
       toastManager.add({
         type: "error",
         title: "Pull request action failed",
@@ -289,6 +307,7 @@ export function usePrActions(
   };
 
   const openInF5 = async (candidate: PrHubResolvedCheckout, intent: PrF5Intent) => {
+    if (!isValid()) return;
     if (busy.current) return;
     busy.current = true;
     setIsOpeningInF5(true);
@@ -296,8 +315,15 @@ export function usePrActions(
       const api = ensureNativeApi();
       const project = candidate.projectId
         ? await waitForRegisteredProject(candidate.projectId)
-        : await registerProjectFromPath(candidate.cwd, candidate.projectTitle);
+        : await registerProjectFromPath(
+            candidate.cwd,
+            candidate.projectTitle,
+            "local",
+            options.scope,
+          );
+      assertValid();
       const serverConfig = await api.server.getConfig();
+      assertValid();
       const result = await createPrF5Thread({
         api,
         candidate: { ...candidate, projectId: project.id },
@@ -306,7 +332,9 @@ export function usePrActions(
         intent,
         preferredModel: project.model,
         providers: serverConfig.providers,
+        scope: options.scope,
       });
+      assertValid();
       toastManager.add({
         type: "success",
         title:
@@ -316,6 +344,7 @@ export function usePrActions(
       setCandidatePicker(null);
       await options.onThreadCreated?.(result.threadId);
     } catch (error) {
+      if (isPrQueueActionCancelled(error) || !isValid()) return;
       toastManager.add({
         type: "error",
         title: intent === "open" ? "Could not open pull request in F5" : "Could not start F5 run",
@@ -328,18 +357,26 @@ export function usePrActions(
   };
 
   const findCheckout = async (intent: PrF5Intent, selectedPath?: string) => {
+    if (!isValid()) return;
     if (busy.current) return;
     busy.current = true;
     setIsOpeningInF5(true);
     let resolved: PrHubResolvedCheckout | undefined;
     try {
       const candidates = await ensureNativeApi().prHub.resolveLocalCheckout({
+        ...accountInput,
         key: pr.key,
         ...(selectedPath ? { selectedPath } : { baseDirectory: settings.addProjectBaseDirectory }),
       });
+      assertValid();
       if (candidates.length === 1) resolved = candidates[0];
       else setCandidatePicker({ candidates, intent });
     } catch (error) {
+      try {
+        assertValid();
+      } catch {
+        return;
+      }
       setCandidatePicker({
         candidates: [],
         intent,
@@ -353,6 +390,7 @@ export function usePrActions(
   };
   const handleOpenInF5 = (intent: PrF5Intent) => findCheckout(intent);
   const selectFolder = async (path?: string) => {
+    if (!isValid()) return;
     if (!candidatePicker || busy.current) return;
     const intent = candidatePicker.intent;
     busy.current = true;
@@ -360,7 +398,13 @@ export function usePrActions(
     let selected: string | null | undefined;
     try {
       selected = path ?? (await ensureNativeApi().dialogs.pickFolder());
+      assertValid();
     } catch (error) {
+      try {
+        assertValid();
+      } catch {
+        return;
+      }
       setCandidatePicker({
         candidates: [],
         intent,
@@ -374,12 +418,13 @@ export function usePrActions(
   };
 
   const handleIgnore = async () => {
+    if (!isValid()) return;
     setIsIgnoring(true);
     try {
       const key = pr.key;
       // Undo belongs to the account that ignored. If the account changes while the toast is
       // up, the request is refused instead of restoring the row for the new account.
-      const accountGeneration = getPrHubAccountGeneration();
+      const accountGeneration = capturedGeneration;
       await ensureNativeApi().prHub.ignore({ key, accountGeneration });
       const toastId = toastManager.add({
         type: "success",
@@ -404,6 +449,7 @@ export function usePrActions(
         },
       });
     } catch (error) {
+      if (isPrQueueActionCancelled(error) || !isValid()) return;
       toastManager.add({
         type: "error",
         title: "Could not ignore pull request",
@@ -415,8 +461,10 @@ export function usePrActions(
   };
 
   const handleRestore = () => {
+    if (!isValid()) return;
+    const finish = options.scope?.startWork();
     void ensureNativeApi()
-      .prHub.unignore({ key: pr.key })
+      .prHub.unignore({ key: pr.key, accountGeneration: capturedGeneration })
       .then(
         () =>
           toastManager.add({
@@ -430,7 +478,8 @@ export function usePrActions(
             title: "Could not restore pull request",
             description: error instanceof Error ? error.message : String(error),
           }),
-      );
+      )
+      .finally(() => finish?.());
   };
 
   const accountGeneration = getPrHubAccountGeneration();
@@ -452,7 +501,19 @@ export function usePrActions(
   };
 
   const handleUnsnooze = () => {
-    void ensureNativeApi().prHub.unsnooze({ key: pr.key });
+    if (!isValid()) return;
+    const finish = options.scope?.startWork();
+    void ensureNativeApi()
+      .prHub.unsnooze({ key: pr.key, ...accountInput })
+      .catch((error: unknown) => {
+        if (isValid())
+          toastManager.add({
+            type: "error",
+            title: "Could not unsnooze pull request",
+            description: error instanceof Error ? error.message : String(error),
+          });
+      })
+      .finally(() => finish?.());
   };
 
   return {
@@ -463,15 +524,21 @@ export function usePrActions(
       onComment: () => setPendingAction("comment"),
       onRequestChanges: () => setPendingAction("requestChanges"),
       onMerge: () => {
+        if (!isValid()) return;
         if (busy.current) {
           toastManager.add({ type: "info", title: "Wait for the current PR action to finish" });
           return;
         }
         if (mergeLookup.current) return;
         mergeLookup.current = true;
+        setIsPreparingMerge(true);
         void (async () => {
           try {
-            const candidates = await ensureNativeApi().prHub.resolveLocalCheckout({ key: pr.key });
+            const candidates = await ensureNativeApi().prHub.resolveLocalCheckout({
+              key: pr.key,
+              ...accountInput,
+            });
+            assertValid();
             const ids = [
               ...new Set(
                 candidates.flatMap((candidate) =>
@@ -485,9 +552,15 @@ export function usePrActions(
                     .settings.prHubDefaultMergeMethod
                 : globalMergeMethod;
             if (currentPrKey.current !== pr.key) return;
+            assertValid();
             setProjectMergeMethod({ key: pr.key, method });
             setPendingAction("merge");
           } catch {
+            try {
+              assertValid();
+            } catch {
+              return;
+            }
             if (currentPrKey.current !== pr.key) return;
             setProjectMergeMethod({ key: pr.key, method: globalMergeMethod });
             setPendingAction("merge");
@@ -499,6 +572,7 @@ export function usePrActions(
             });
           } finally {
             mergeLookup.current = false;
+            setIsPreparingMerge(false);
           }
         })();
       },
@@ -546,6 +620,7 @@ export function usePrActions(
       candidatePicker,
       setCandidatePicker,
       isOpeningInF5,
+      isPreparingMerge,
       openInF5,
       selectFolder,
     },

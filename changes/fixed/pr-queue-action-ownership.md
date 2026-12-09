@@ -1,0 +1,1 @@
+- Keep pending queue actions attached to their original pull request when another row is selected.

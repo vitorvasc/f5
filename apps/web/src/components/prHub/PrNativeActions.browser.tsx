@@ -24,7 +24,8 @@ vi.mock("./PrDetailsTabs", () => ({ PrDetailsTabs: () => null }));
 vi.mock("../../nativeApi", () => ({
   ensureNativeApi: () => ({ prHub: api }) as unknown as NativeApi,
 }));
-vi.mock("../../lib/prHubAccount", () => ({
+vi.mock("../../lib/prHubAccount", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/prHubAccount")>()),
   getPrHubAccountGeneration: () => "gen-1",
   getPrHubSelectedAccountId: () => undefined,
   getPrHubDraftIdentity: () => ["gitlab.example", 42],

@@ -16,6 +16,11 @@ Forgejo/Gitea without leaving F5. Each repository can use its own account.
 3. Use the button at the end of a row for its next step, such as **Review**, **Fix CI** or
    **Merge**.
 
+Right-click a queue row to open its actions. With focus on the queue and a rendered active
+row, or on a control inside a row, press the context-menu key or <kbd>Shift</kbd>+<kbd>F10</kbd>.
+The menu opens when you release the key. Opening or dismissing it preserves the selected row,
+side panel and checked rows. Choosing an action applies it to the row whose menu you opened.
+
 To add GitLab, Bitbucket Cloud, Azure DevOps, Forgejo/Gitea or another GitHub host:
 
 1. Open the **⋯** menu in the Pull requests title bar and choose **Manage accounts**. It opens

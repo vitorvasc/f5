@@ -25,6 +25,7 @@ import {
 import { PR_QUEUE_COLLAPSE_STORAGE_KEY } from "./prQueueModel";
 import type { PrQueueSearch } from "./prQueueSearch";
 import { PrQueueView } from "./PrQueueView";
+import { showContextMenuFallback } from "../../contextMenuFallback";
 
 const api = vi.hoisted(() => ({
   getOverview: vi.fn(),
@@ -39,9 +40,22 @@ const api = vi.hoisted(() => ({
   bulkUpdate: vi.fn(),
   getFiles: vi.fn(),
   merge: vi.fn(),
+  native: false,
+  showMenu: vi.fn(),
+  unignore: vi.fn(),
+  openExternal: vi.fn(),
 }));
+vi.mock("../../env", () => ({ isElectron: true }));
 vi.mock("../../nativeApi", () => ({
-  ensureNativeApi: () => ({ prHub: api }) as unknown as NativeApi,
+  ensureNativeApi: () =>
+    ({
+      prHub: api,
+      contextMenu: {
+        show: (...args: Parameters<typeof showContextMenuFallback>) =>
+          api.native ? api.showMenu(...args) : showContextMenuFallback(...args),
+      },
+      shell: { openExternal: api.openExternal },
+    }) as unknown as NativeApi,
 }));
 // The page content has its own tests; here it only has to show what the queue hands it.
 vi.mock("./PrPageContent", () => ({
@@ -302,6 +316,7 @@ const lastSearch = () => history.at(-1);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  api.native = false;
   history.length = 0;
   window.localStorage.removeItem(PR_QUEUE_COLLAPSE_STORAGE_KEY);
   setPrHubSelectedAccountId(undefined);
@@ -359,6 +374,150 @@ it("groups the queue by section with counts and loads nothing for collapsed sect
   expect(sectionRequests()).toContain("team");
   expect(window.localStorage.getItem(PR_QUEUE_COLLAPSE_STORAGE_KEY)).toBe('{"team":false}');
 });
+
+it("opens another row's real context menu without changing the peek or checked rows", async () => {
+  await renderQueue({ pr: keyOf(1) });
+  await expect.element(peek(1)).toBeVisible();
+  await tick(1).click();
+  const before = [...history];
+  row("Bravo review")
+    .element()
+    .dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 200,
+        clientY: 250,
+      }),
+    );
+  await expect.element(page.getByRole("menuitem", { name: "Open", exact: true })).toBeVisible();
+  await expect.element(peek(1)).toBeVisible();
+  expect(history).toEqual(before);
+  await expect.element(tick(1)).toBeChecked();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
+  expect(history).toEqual(before);
+  await expect.element(tick(1)).toBeChecked();
+  row("Bravo review")
+    .element()
+    .dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 200,
+        clientY: 250,
+      }),
+    );
+  await page.getByRole("menuitem", { name: "Open", exact: true }).click();
+  await expect.element(page.getByTestId("pr-page")).toHaveTextContent("Bravo review");
+});
+
+it("releases an immediate menu action across the page layout switch", async () => {
+  await renderQueue({ pr: keyOf(1) });
+  await expect.element(peek(1)).toBeVisible();
+  row("Bravo review")
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  await page.getByRole("menuitem", { name: "Open", exact: true }).click();
+  await expect.element(page.getByTestId("pr-page")).toHaveTextContent("Bravo review");
+  await page.getByRole("button", { name: /Queue/ }).click();
+  await expect.element(peek(2)).toBeVisible();
+  await peek(2).getByRole("button", { name: "Snooze", exact: true }).click();
+  await expect.element(page.getByRole("dialog")).toHaveTextContent("Snooze pull request");
+});
+
+it("keeps a trusted click active while opening the forge", async () => {
+  api.openExternal.mockImplementation(async () => {
+    expect(navigator.userActivation.isActive).toBe(true);
+  });
+  await renderQueue();
+  await expect.element(row("Alpha review")).toBeVisible();
+  row("Bravo review")
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  await page.getByRole("menuitem", { name: "Open on GitHub", exact: true }).click();
+  expect(api.openExternal).toHaveBeenCalledWith("https://github.com/octo/repo/pull/2");
+});
+
+it("blocks a deferred native choice after bulk Merge reserves the queue", async () => {
+  api.native = true;
+  let resolve!: (value: string) => void;
+  api.showMenu.mockImplementation(
+    () =>
+      new Promise<string>((done) => {
+        resolve = done;
+      }),
+  );
+  await renderQueue();
+  await expect.element(row("Delta ready")).toBeVisible();
+  row("Bravo review")
+    .element()
+    .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  await expect.poll(() => api.showMenu.mock.calls.length).toBe(1);
+  await tick(4).click();
+  await bulkBar().getByRole("button", { name: "Merge ready (1)" }).click();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  resolve("open");
+  await new Promise((done) => setTimeout(done, 50));
+  expect(history).toEqual([]);
+});
+
+it.each(["account", "page", "filter"] as const)(
+  "ignores late native results after a %s change",
+  async (change) => {
+    api.native = true;
+    let resolve!: (value: string) => void;
+    api.showMenu.mockImplementation(
+      () =>
+        new Promise<string>((done) => {
+          resolve = done;
+        }),
+    );
+    await renderQueue({ pr: keyOf(1) });
+    await expect.element(peek(1)).toBeVisible();
+    row("Bravo review")
+      .element()
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+    await expect.poll(() => api.showMenu.mock.calls.length).toBe(1);
+    if (change === "account")
+      setPrHubAccount({ host: "github.com", viewerId: 2, generation: "gen-2" });
+    else if (change === "page") await peek(1).getByRole("button", { name: /Open/ }).first().click();
+    else {
+      const input = page.getByRole("combobox", { name: "Search pull requests" });
+      await input.fill("no matches");
+      await expect.poll(() => lastSearch()?.q).toBe("no matches");
+    }
+    const before = [...history];
+    resolve("open");
+    await new Promise((done) => setTimeout(done, 50));
+    expect(history).toEqual(before);
+  },
+);
+
+it.each(["ContextMenu", "F10"])(
+  "opens the row menu on %s release and suppresses duplicate browser events",
+  async (key) => {
+    await renderQueue({ pr: keyOf(1) });
+    await expect.element(peek(1)).toBeVisible();
+    const list = page.getByRole("listbox", { name: "Pull requests" }).element() as HTMLElement;
+    list.focus();
+    const down = new KeyboardEvent("keydown", {
+      key,
+      shiftKey: key === "F10",
+      bubbles: true,
+      cancelable: true,
+    });
+    list.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    list.dispatchEvent(new KeyboardEvent("keyup", { key, shiftKey: key === "F10", bubbles: true }));
+    await expect.element(page.getByRole("menuitem", { name: "Open", exact: true })).toBeVisible();
+    list.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    await userEvent.keyboard("{Escape}");
+    expect(document.activeElement).toBe(list);
+  },
+);
 
 it("warms a rested row from the cache and ignores touch and a pointer that leaves", async () => {
   api.getDetail.mockImplementation(async (input: { cacheOnly?: boolean }) => {

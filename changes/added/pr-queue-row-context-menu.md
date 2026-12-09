@@ -1,0 +1,1 @@
+- Open pull request queue actions by right-clicking a row, pressing the context-menu key, or pressing Shift+F10 with a row focused.

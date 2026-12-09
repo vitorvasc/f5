@@ -16,13 +16,16 @@ export function dismissContextMenuFallback(restoreFocus = true): void {
 export function showContextMenuFallback<T extends string>(
   items: readonly ContextMenuItem<T>[],
   position?: { x: number; y: number },
+  signal?: AbortSignal,
 ): Promise<T | null> {
+  if (signal?.aborted) return Promise.resolve(null);
   // Only one menu at a time; replacing it must not leak its DOM or listeners.
   dismissContextMenuFallback(false);
   return new Promise<T | null>((resolve) => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;inset:0;z-index:9999";
+    overlay.addEventListener("contextmenu", (event) => event.preventDefault());
 
     const menu = document.createElement("div");
     menu.className =
@@ -49,6 +52,7 @@ export function showContextMenuFallback<T extends string>(
     function cleanup(result: T | null, restoreFocus = true) {
       if (disposed) return;
       disposed = true;
+      signal?.removeEventListener("abort", onAbort);
       if (activeDismiss === dismiss) activeDismiss = null;
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("focusin", onFocusIn);
@@ -62,6 +66,9 @@ export function showContextMenuFallback<T extends string>(
       resolve(result);
     }
     const dismiss = (restoreFocus: boolean) => cleanup(null, restoreFocus);
+    const onAbort = () => cleanup(null, false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    menu.addEventListener("contextmenu", (event) => event.preventDefault());
 
     const enabledItems = (container = levels.at(-1)!.menu) =>
       Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(
