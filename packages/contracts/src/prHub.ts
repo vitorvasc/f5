@@ -346,8 +346,15 @@ const prHubAccountScope = {
   accountGeneration: Schema.optional(Schema.String),
   stalledBefore: Schema.optional(IsoDateTime),
 };
+/** A full repository owner or forge namespace accepted by the queue filter. */
+export const PrHubOwnerFilter = Schema.String.check(
+  Schema.isTrimmed(),
+  Schema.isMinLength(1),
+  Schema.isMaxLength(200),
+);
 /** The search and filters that narrow the queue; a saved view keeps one of these. */
 const prHubQueueFilters = {
+  owner: Schema.optional(PrHubOwnerFilter),
   query: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
   draft: Schema.optional(Schema.Literals(["only", "hide"])),
   review: Schema.optional(PrReviewDecision),
@@ -398,9 +405,10 @@ export const PrHubOverview = Schema.Struct({
   unreadCount: Schema.optional(NonNegativeInt),
   /** Per saved query id: matches that need the viewer (review, action, ready). */
   savedCounts: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
-  /** Values the queue's filters offer, most common first, from active pull requests. */
+  /** Owners cover all tracked statuses; other facets rank active values by frequency. */
   facets: Schema.optional(
     Schema.Struct({
+      owners: Schema.optional(Schema.Array(Schema.String)),
       repositories: Schema.Array(Schema.String),
       authors: Schema.Array(Schema.String),
       labels: Schema.Array(Schema.String),

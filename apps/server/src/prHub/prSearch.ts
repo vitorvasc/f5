@@ -1,5 +1,10 @@
 import type { TrackedPullRequest } from "@t3tools/contracts";
 
+export function prOwnerPredicate(owner: string) {
+  const normalized = owner.toLowerCase();
+  return (pr: TrackedPullRequest) => pr.repository.owner.toLowerCase() === normalized;
+}
+
 /** Parse once per listing, before pagination, so qualifiers work identically across forges. */
 export function prSearchPredicate(raw: string, viewer: string | null) {
   const text: string[] = [];
@@ -16,6 +21,10 @@ export function prSearchPredicate(raw: string, viewer: string | null) {
     }
     const add = (test: (pr: TrackedPullRequest) => boolean) =>
       tests.push((pr) => (negated ? !test(pr) : test(pr)));
+    if (key === "org") {
+      add(prOwnerPredicate(value));
+      continue;
+    }
     if (key === "label") {
       const label = match![3]!;
       const labels = /^"[^"]*"$/.test(label) ? [label.slice(1, -1)] : label.split(",");
@@ -76,6 +85,8 @@ export function prSearchPredicate(raw: string, viewer: string | null) {
   }
   const terms = text.map(normalize);
   return (pr: TrackedPullRequest) => {
+    if (!tests.every((test) => test(pr))) return false;
+    if (terms.length === 0) return true;
     const haystack = (
       pr.title +
       " " +
@@ -85,6 +96,6 @@ export function prSearchPredicate(raw: string, viewer: string | null) {
       " " +
       (pr.author ?? "")
     ).toLowerCase();
-    return tests.every((test) => test(pr)) && terms.every((term) => haystack.includes(term));
+    return terms.every((term) => haystack.includes(term));
   };
 }

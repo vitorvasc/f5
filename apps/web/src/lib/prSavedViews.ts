@@ -1,9 +1,18 @@
 import { Schema } from "effect";
+import { PrHubOwnerFilter } from "@t3tools/contracts";
+
+export const PR_QUEUE_SEARCH_MAX_LENGTH = 500;
+const decodeOwner = Schema.decodeUnknownOption(PrHubOwnerFilter);
+export function parsePrQueueOwner(value: unknown): string | undefined {
+  const decoded = decodeOwner(typeof value === "string" ? value.trim() : value);
+  return decoded._tag === "Some" ? decoded.value : undefined;
+}
 
 /** The parts of the queue's URL state a saved view keeps: its search and its filters. */
 export const PR_SAVED_VIEW_FILTERS = [
   "q",
   "repo",
+  "org",
   "author",
   "label",
   "ci",
@@ -43,9 +52,15 @@ export function normalizePrSavedViews(value: unknown): ReadonlyArray<PrSavedView
     if (typeof name !== "string" || !query || typeof query !== "object") continue;
     const label = normalizePrSavedViewName(name);
     const filters = Object.fromEntries(
-      PR_SAVED_VIEW_FILTERS.flatMap((filter) => {
+      PR_SAVED_VIEW_FILTERS.flatMap<readonly [PrSavedViewFilter, string]>((filter) => {
         const filterValue = (query as Record<string, unknown>)[filter];
-        return typeof filterValue === "string" && filterValue.trim() && filterValue.length <= 500
+        if (filter === "org") {
+          const owner = parsePrQueueOwner(filterValue);
+          return owner ? [[filter, owner] as const] : [];
+        }
+        return typeof filterValue === "string" &&
+          filterValue.trim() &&
+          filterValue.length <= PR_QUEUE_SEARCH_MAX_LENGTH
           ? [[filter, filterValue] as const]
           : [];
       }),

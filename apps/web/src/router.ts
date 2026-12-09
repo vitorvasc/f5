@@ -4,6 +4,7 @@ import { createRouter } from "@tanstack/react-router";
 
 import { RoutePendingSkeleton } from "./components/RoutePendingSkeleton";
 import { followPrHubAccountSetting } from "./lib/prHubAccountSetting";
+import { parseAppSearch } from "./lib/parseAppSearch";
 import { routeTree } from "./routeTree.gen";
 import { StoreProvider } from "./store";
 import { isQueryRetryable } from "./wsTransport";
@@ -25,6 +26,7 @@ export function getRouter(history: RouterHistory) {
   followPrHubAccountSetting(() => void queryClient.invalidateQueries({ queryKey: ["prHub"] }));
 
   return createRouter({
+    parseSearch: parseAppSearch,
     routeTree,
     history,
     context: {

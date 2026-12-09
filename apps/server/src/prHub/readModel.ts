@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { Effect } from "effect";
-import { prSearchPredicate } from "./prSearch.ts";
+import { Effect, Schema } from "effect";
+import { prOwnerPredicate, prSearchPredicate } from "./prSearch.ts";
 import {
   PrHubListFilter,
+  PrHubOwnerFilter,
   type PrHubListInput,
   type PrHubListPage,
   type PrHubOverview,
@@ -86,6 +87,7 @@ export function defaultPrHubCoverage(
 
 /** Enough for a filter's suggestions; anything rarer is still reachable by typing it. */
 const FACET_LIMIT = 200;
+const isOwnerFilter = Schema.is(PrHubOwnerFilter);
 const tally = (counts: Map<string, number>, value: string) =>
   counts.set(value, (counts.get(value) ?? 0) + 1);
 const mostCommon = (counts: ReadonlyMap<string, number>) =>
@@ -94,12 +96,17 @@ const mostCommon = (counts: ReadonlyMap<string, number>) =>
     .slice(0, FACET_LIMIT)
     .map(([value]) => value);
 
-type QueueFilters = Pick<PrHubListInput, "query" | "repository" | "ci" | "review" | "draft">;
+type QueueFilters = Pick<
+  PrHubListInput,
+  "query" | "owner" | "repository" | "ci" | "review" | "draft"
+>;
 
 /** The search and filters of the queue, shared by lists and saved-view counts. */
 function queueFilterPredicate(filters: QueueFilters, viewerLogin: string | null) {
   const matchesSearch = prSearchPredicate(filters.query ?? "", viewerLogin);
+  const matchesOwner = filters.owner ? prOwnerPredicate(filters.owner) : () => true;
   return (pr: TrackedPullRequest) =>
+    matchesOwner(pr) &&
     (!filters.repository || pr.repository.nameWithOwner === filters.repository) &&
     (!filters.ci || pr.checkRollup === filters.ci) &&
     (!filters.draft || pr.isDraft === (filters.draft === "only")) &&
@@ -133,9 +140,20 @@ export function prHubOverview(
     PR_HUB_SECTIONS.map((section) => [section, 0]),
   ) as Record<PrHubSection, number>;
   const repositories = new Map<string, number>();
+  const owners = new Map<string, string>();
+  const seenOwners = new Set<string>();
   const authors = new Map<string, number>();
   const labels = new Map<string, number>();
   for (const pr of [...pullRequests, ...recentlyResolved]) {
+    const owner = pr.repository.owner;
+    if (!seenOwners.has(owner)) {
+      seenOwners.add(owner);
+      if (isOwnerFilter(owner)) {
+        const key = owner.toLowerCase();
+        const previous = owners.get(key);
+        if (previous === undefined || owner < previous) owners.set(key, owner);
+      }
+    }
     for (const filter of PrHubListFilter.literals) {
       if (matchesPrHubFilter(pr, filter, stalledBefore, now)) counts[filter]++;
     }
@@ -159,6 +177,9 @@ export function prHubOverview(
     unreadCount,
     ...(saved.length > 0 ? { savedCounts } : {}),
     facets: {
+      owners: [...owners]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, value]) => value),
       repositories: mostCommon(repositories),
       authors: mostCommon(authors),
       labels: mostCommon(labels),

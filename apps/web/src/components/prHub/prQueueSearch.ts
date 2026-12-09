@@ -1,6 +1,13 @@
 import type { PrHubListInput, PrHubSavedQuery, PrHubSection } from "@t3tools/contracts";
 
-import { PR_SAVED_VIEW_FILTERS, type PrSavedViewSetting } from "../../lib/prSavedViews";
+import {
+  PR_SAVED_VIEW_FILTERS,
+  PR_QUEUE_SEARCH_MAX_LENGTH,
+  parsePrQueueOwner,
+  type PrSavedViewSetting,
+} from "../../lib/prSavedViews";
+
+export { PR_QUEUE_SEARCH_MAX_LENGTH } from "../../lib/prSavedViews";
 
 /** Everything the queue keeps in the URL, so Back, Forward and shared links restore it. */
 export interface PrQueueSearch {
@@ -10,6 +17,7 @@ export interface PrQueueSearch {
   tab?: PrQueueTab;
   q?: string;
   repo?: string;
+  org?: string;
   author?: string;
   label?: string;
   ci?: PrQueueCi;
@@ -62,13 +70,17 @@ export function parsePrQueueSearch(input: Record<string, unknown>): PrQueueSearc
   const tab = page ? oneOf(input.tab, PR_QUEUE_TABS) : undefined;
   const status = oneOf(input.status, PR_QUEUE_STATUSES);
   // The search field keeps the user's spacing, so only its length is checked.
-  const q = typeof input.q === "string" && input.q.length <= 500 && input.q.trim() ? input.q : "";
+  const q =
+    typeof input.q === "string" && input.q.length <= PR_QUEUE_SEARCH_MAX_LENGTH && input.q.trim()
+      ? input.q
+      : "";
   const search: { [Key in keyof PrQueueSearch]: PrQueueSearch[Key] | undefined } = {
     pr,
     view: page ? "page" : undefined,
     tab: tab === "overview" ? undefined : tab,
     q: q || undefined,
     repo: text(input.repo, 200),
+    org: parsePrQueueOwner(input.org),
     author: text(input.author, 100),
     label: text(input.label, 100),
     ci: oneOf(input.ci, PR_QUEUE_CI),
@@ -103,7 +115,9 @@ export function prQueueSearchOpening(
   return parsePrQueueSearch({ ...current.search, pr: prKey, view: undefined, tab: undefined });
 }
 
-export const PR_QUEUE_FACETS = ["repo", "author", "label", "ci", "review", "draft"] as const;
+export const PR_QUEUE_TEXT_FACETS = ["repo", "org", "author", "label"] as const;
+export type PrQueueTextFacet = (typeof PR_QUEUE_TEXT_FACETS)[number];
+export const PR_QUEUE_FACETS = [...PR_QUEUE_TEXT_FACETS, "ci", "review", "draft"] as const;
 export type PrQueueFacet = (typeof PR_QUEUE_FACETS)[number];
 
 /** Whether a search or a filter narrows the queue. */
@@ -116,12 +130,12 @@ export type PrQueueFilters = Pick<PrQueueSearch, (typeof PR_SAVED_VIEW_FILTERS)[
 
 /** The filters a view would save: what narrows the queue now, with the search trimmed. */
 export function prQueueFilters(search: PrQueueSearch): PrQueueFilters {
-  const { q, repo, author, label, ci, review, draft } = parsePrQueueSearch({
+  const parsed = parsePrQueueSearch({
     ...search,
     q: search.q?.trim(),
   });
   return Object.fromEntries(
-    Object.entries({ q, repo, author, label, ci, review, draft }).filter(
+    PR_SAVED_VIEW_FILTERS.map((key) => [key, parsed[key]]).filter(
       ([, value]) => value !== undefined,
     ),
   );
@@ -157,11 +171,14 @@ export function prSavedViewSearch(search: PrQueueSearch, view: PrSavedViewSettin
 
 /** The saved views as the server counts them, in the terms of a list request. */
 export function prSavedQueries(views: readonly PrSavedViewSetting[]): PrHubSavedQuery[] {
-  return views.map((view) => {
-    const { query, repository, ci, review, draft } = prQueueListInput(prSavedViewFilters(view));
+  return views.flatMap((view) => {
+    const filters = prSavedViewFilters(view);
+    if (Object.keys(filters).length === 0) return [];
+    const { query, owner, repository, ci, review, draft } = prQueueListInput(filters);
     return {
       id: view.id,
       ...(query ? { query } : {}),
+      ...(owner ? { owner } : {}),
       ...(repository ? { repository } : {}),
       ...(ci ? { ci } : {}),
       ...(review ? { review } : {}),
@@ -182,7 +199,7 @@ export function prQueueQuery(search: PrQueueSearch): string {
   ]
     .filter(Boolean)
     .join(" ")
-    .slice(0, 500);
+    .slice(0, PR_QUEUE_SEARCH_MAX_LENGTH);
 }
 
 export interface PrQueueSuggestion {
@@ -194,6 +211,7 @@ export interface PrQueueSuggestion {
 }
 
 export interface PrQueueFacetValues {
+  readonly owners?: readonly string[] | undefined;
   readonly repositories: readonly string[];
   readonly authors: readonly string[];
   readonly labels: readonly string[];
@@ -201,6 +219,7 @@ export interface PrQueueFacetValues {
 
 const QUALIFIERS: ReadonlyArray<{ readonly key: string; readonly detail: string }> = [
   { key: "repo", detail: "Repository" },
+  { key: "org", detail: "Organization" },
   { key: "author", detail: "Author, or me" },
   { key: "label", detail: "Label" },
   { key: "review", detail: "Review decision" },
@@ -233,30 +252,41 @@ export function prQueueSuggestions(
   const [, negation = "", rawKey = "", partial] = match;
   const key = rawKey.toLowerCase();
   if (partial === undefined) {
-    return QUALIFIERS.filter((qualifier) => qualifier.key.startsWith(key)).map((qualifier) => ({
-      label: `${negation}${qualifier.key}:`,
-      detail: qualifier.detail,
-      text: `${head}${negation}${qualifier.key}:`,
-    }));
+    return QUALIFIERS.filter((qualifier) => qualifier.key.startsWith(key))
+      .map((qualifier) => ({
+        label: `${negation}${qualifier.key}:`,
+        detail: qualifier.detail,
+        text: `${head}${negation}${qualifier.key}:`,
+      }))
+      .filter((suggestion) => suggestion.text.length <= PR_QUEUE_SEARCH_MAX_LENGTH)
+      .slice(0, MAX_SUGGESTIONS);
   }
   const values =
     key === "repo"
       ? facets?.repositories
-      : key === "author"
-        ? [...new Set(["me", ...(facets?.authors ?? [])])]
-        : key === "label"
-          ? facets?.labels
-          : Object.hasOwn(FIXED_VALUES, key)
-            ? FIXED_VALUES[key]
-            : undefined;
+      : key === "org"
+        ? facets?.owners
+        : key === "author"
+          ? [...new Set(["me", ...(facets?.authors ?? [])])]
+          : key === "label"
+            ? facets?.labels
+            : Object.hasOwn(FIXED_VALUES, key)
+              ? FIXED_VALUES[key]
+              : undefined;
   const typed = partial.replaceAll('"', "").toLowerCase();
-  return (values ?? [])
-    .filter((value) => value.toLowerCase().includes(typed) && value.toLowerCase() !== typed)
-    .slice(0, MAX_SUGGESTIONS)
-    .map((value) => ({
+  const suggestions: PrQueueSuggestion[] = [];
+  for (const value of values ?? []) {
+    const normalized = value.toLowerCase();
+    if (!normalized.includes(typed) || normalized === typed) continue;
+    const suggestion = {
       label: `${negation}${key}:${value}`,
       text: `${head}${negation}${key}:${qualifierValue(value)} `,
-    }));
+    };
+    if (suggestion.text.length > PR_QUEUE_SEARCH_MAX_LENGTH) continue;
+    suggestions.push(suggestion);
+    if (suggestions.length === MAX_SUGGESTIONS) break;
+  }
+  return suggestions;
 }
 
 const VISIBILITY = {
@@ -280,6 +310,7 @@ export function prQueueListInput(search: PrQueueSearch, section?: PrHubSection):
     ...(status !== "active" ? { sort: "updated" as const } : section ? { section } : {}),
     ...(query ? { query } : {}),
     ...(search.repo ? { repository: search.repo } : {}),
+    ...(search.org ? { owner: search.org } : {}),
     ...(search.ci ? { ci: search.ci } : {}),
     ...(search.review ? { review: search.review } : {}),
     ...(search.draft ? { draft: search.draft } : {}),

@@ -18,6 +18,7 @@ import {
 // One clock reading for the whole file. Read per call, two rows built a millisecond apart
 // get different timestamps, and a sort that should tie on `updatedAt` orders them by it.
 const NOW = Date.now();
+
 const daysAgo = (days: number) => new Date(NOW - days * 86_400_000).toISOString();
 
 function makePr(
@@ -88,6 +89,103 @@ function snapshot(count = 5000): PrHubSnapshot {
     ),
   };
 }
+describe("organization filtering", () => {
+  it("restricts each active section and keeps saved counts within viewer-action sections", () => {
+    const sections = ["review", "action", "ready", "waiting"] as const;
+    const rows = sections.flatMap((section) =>
+      ["octo", "other"].map((owner) =>
+        makePr({
+          attentionState: "review_requested",
+          section,
+          repository: { owner, repo: section, nameWithOwner: owner + "/" + section },
+        }),
+      ),
+    );
+    const data = { ...snapshot(0), pullRequests: rows };
+    for (const section of sections) {
+      expect(listPrHubPullRequests(data, "1", { section, owner: "OCTO" }).pullRequests).toEqual([
+        rows.find((pr) => pr.section === section && pr.repository.owner === "octo"),
+      ]);
+    }
+    expect(
+      prHubOverview(data, "1", undefined, NOW, [{ id: "octo", owner: "octo" }]).savedCounts,
+    ).toEqual({ octo: 3 });
+  });
+  it("filters all statuses, intersects search, and bypasses filters for direct lookup", () => {
+    for (const visibility of ["active", "snoozed", "ignored", "resolved"] as const) {
+      const pr = makePr({
+        attentionState: "review_requested",
+        ...(visibility === "snoozed"
+          ? { snoozedUntil: new Date(NOW + 86400000).toISOString() }
+          : {}),
+        ...(visibility === "ignored" ? { ignoredAt: daysAgo(1) } : {}),
+        ...(visibility === "resolved" ? { state: "closed" as const } : {}),
+      });
+      const data = {
+        ...snapshot(0),
+        pullRequests: visibility === "resolved" ? [] : [pr],
+        recentlyResolved: visibility === "resolved" ? [pr] : [],
+      };
+      expect(
+        listPrHubPullRequests(data, "1", { visibility, owner: "OCTO" }).pullRequests,
+      ).toHaveLength(1);
+      expect(
+        listPrHubPullRequests(data, "1", { visibility, owner: "other" }).pullRequests,
+      ).toHaveLength(0);
+      expect(
+        listPrHubPullRequests(data, "1", { visibility, owner: "octo", query: "-org:octo" })
+          .pullRequests,
+      ).toHaveLength(0);
+      expect(
+        listPrHubPullRequests(data, "1", { key: pr.key, owner: "other" }).pullRequests,
+      ).toHaveLength(1);
+    }
+  });
+
+  it("offers deterministic uncapped owners across statuses and restricts saved counts", () => {
+    const rows = Array.from({ length: 1200 }, (_, i) =>
+      makePr({
+        attentionState: "review_requested",
+        repository: { owner: "octo", repo: String(i % 200), nameWithOwner: "octo/" + (i % 200) },
+      }),
+    );
+    const rare = makePr({
+      attentionState: "review_requested",
+      repository: { owner: "Rare", repo: "x", nameWithOwner: "Rare/x" },
+    });
+    const data = {
+      ...snapshot(0),
+      pullRequests: [
+        ...rows,
+        rare,
+        { ...rare, repository: { ...rare.repository, owner: "rare" } },
+        {
+          ...rare,
+          repository: { ...rare.repository, owner: "Snoozed" },
+          snoozedUntil: new Date(NOW + 86400000).toISOString(),
+        },
+        { ...rare, repository: { ...rare.repository, owner: "Ignored" }, ignoredAt: daysAgo(1) },
+        { ...rare, repository: { ...rare.repository, owner: " " } },
+        { ...rare, repository: { ...rare.repository, owner: "x".repeat(201) } },
+      ],
+      recentlyResolved: [
+        { ...rare, repository: { ...rare.repository, owner: "Closed" }, state: "closed" as const },
+      ],
+    };
+    const overview = prHubOverview(data, "1", undefined, NOW, [
+      { id: "octo", owner: "OCTO" },
+      { id: "rare", owner: "rare" },
+    ]);
+    expect(overview.facets?.owners).toEqual(["Closed", "Ignored", "octo", "Rare", "Snoozed"]);
+    expect(overview.facets?.repositories).toHaveLength(200);
+    expect(overview.facets?.repositories).not.toContain("Rare/x");
+    expect(overview.savedCounts).toEqual({ octo: 1200, rare: 2 });
+    expect(
+      prHubOverview({ ...data, pullRequests: [...data.pullRequests].reverse() }, "1").facets
+        ?.owners,
+    ).toEqual(["Closed", "Ignored", "octo", "Rare", "Snoozed"]);
+  });
+});
 describe("PR Hub bounded read model", () => {
   it("combines draft/review filters and GitHub-style qualifiers before pagination", () => {
     const data: PrHubSnapshot = {
@@ -211,6 +309,7 @@ describe("PR Hub bounded read model", () => {
         ],
       };
       expect(prHubOverview(labelled, "1").facets).toEqual({
+        owners: ["acme", "octo"],
         repositories: ["octo/repo", "acme/web"],
         authors: ["me", "someone", "zoe"],
         labels: ["bug", "size:S"],

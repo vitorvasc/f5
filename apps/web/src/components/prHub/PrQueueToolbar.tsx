@@ -19,6 +19,9 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import {
   PR_QUEUE_FACETS,
+  PR_QUEUE_TEXT_FACETS,
+  PR_QUEUE_SEARCH_MAX_LENGTH,
+  type PrQueueTextFacet,
   PR_QUEUE_STATUSES,
   prQueueSuggestions,
   type PrQueueFacet,
@@ -40,6 +43,7 @@ const STATUS_LABELS: Record<PrQueueStatus, string> = {
 
 const FACET_LABELS: Record<PrQueueFacet, string> = {
   repo: "Repository",
+  org: "Organization",
   author: "Author",
   label: "Label",
   ci: "Checks",
@@ -171,8 +175,8 @@ function SearchField({
         aria-activedescendant={open ? `${listId}-${activeIndex}` : undefined}
         autoComplete="off"
         spellCheck={false}
-        maxLength={500}
-        placeholder="Search, paste a PR link, or filter with repo: author: label:"
+        maxLength={PR_QUEUE_SEARCH_MAX_LENGTH}
+        placeholder="Search, paste a PR link, or filter with repo: org: author: label:"
         className="[&_input]:ps-8"
         value={text}
         onChange={(event) => {
@@ -248,7 +252,7 @@ function FacetCombobox({
   options,
   onChange,
 }: {
-  facet: "repo" | "author" | "label";
+  facet: PrQueueTextFacet;
   value: string | undefined;
   options: readonly string[];
   onChange: (value: string | undefined) => void;
@@ -258,11 +262,15 @@ function FacetCombobox({
     facetValueLabel(facet, option).toLowerCase().includes(search.toLowerCase()),
   );
   const label = FACET_LABELS[facet];
+  const selected =
+    facet === "org" && value
+      ? (options.find((option) => option.toLowerCase() === value.toLowerCase()) ?? value)
+      : value;
   return (
     <Combobox
       items={[...options]}
       filteredItems={filtered}
-      value={value ?? null}
+      value={selected ?? null}
       autoHighlight
       onOpenChange={(open) => {
         if (!open) setSearch("");
@@ -348,6 +356,7 @@ export function PrQueueToolbar({
   const activeFacets = PR_QUEUE_FACETS.filter((facet) => search[facet] !== undefined);
   const facetOptions = {
     repo: facets?.repositories ?? [],
+    org: facets?.owners ?? [],
     author: [...new Set(["me", ...(facets?.authors ?? [])])],
     label: facets?.labels ?? [],
   };
@@ -373,7 +382,7 @@ export function PrQueueToolbar({
         </PopoverTrigger>
         <PopoverPopup align="start" className="w-80">
           <div className="flex flex-col gap-3">
-            {(["repo", "author", "label"] as const).map((facet) => (
+            {PR_QUEUE_TEXT_FACETS.map((facet) => (
               <div key={facet} className="flex flex-col gap-1">
                 <span className="text-xs font-medium text-foreground">{FACET_LABELS[facet]}</span>
                 <FacetCombobox

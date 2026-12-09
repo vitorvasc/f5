@@ -3,6 +3,13 @@ import "../../index.css";
 import { useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import {
   PullRequestKey,
   ThreadId,
   type NativeApi,
@@ -17,13 +24,14 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { APP_SETTINGS_STORAGE_KEY } from "../../appSettings";
+import { parseAppSearch } from "../../lib/parseAppSearch";
 import {
   getPrHubSelectedAccountId,
   setPrHubAccount,
   setPrHubSelectedAccountId,
 } from "../../lib/prHubAccount";
 import { PR_QUEUE_COLLAPSE_STORAGE_KEY } from "./prQueueModel";
-import type { PrQueueSearch } from "./prQueueSearch";
+import { parsePrQueueSearch, type PrQueueSearch } from "./prQueueSearch";
 import { PrQueueView } from "./PrQueueView";
 
 const api = vi.hoisted(() => ({
@@ -218,7 +226,12 @@ function overview(input: PrHubOverviewInput = {}): PrHubOverview {
       pending: { searches: server.backlog ? 2 : 0, hydrations: 0 },
       message: null,
     },
-    facets: { repositories: ["octo/repo"], authors: ["me", "alice"], labels: [] },
+    facets: {
+      owners: [...new Set(tracked().map((pr) => pr.repository.owner))],
+      repositories: ["octo/repo"],
+      authors: ["me", "alice"],
+      labels: [],
+    },
     coverage: [],
   } as unknown as PrHubOverview;
 }
@@ -239,6 +252,7 @@ async function list(input: PrHubListInput & { cursor?: string }) {
             : isActive(pr);
     return (
       visible &&
+      (!input.owner || pr.repository.owner.toLowerCase() === input.owner.toLowerCase()) &&
       (!input.unread || isUnread(pr)) &&
       (!input.section || pr.section === input.section) &&
       (!input.query || pr.title.toLowerCase().includes(input.query.toLowerCase())) &&
@@ -299,6 +313,116 @@ const row = (title: string) => page.getByRole("option", { name: new RegExp(title
 const peek = (number: number) =>
   page.getByRole("complementary", { name: `Pull request octo/repo#${number}` });
 const lastSearch = () => history.at(-1);
+
+it("restores organization filters through route history, reload and clearing", async () => {
+  server.prs = [
+    ...server.prs,
+    makePr(99, "Other organization", "review", {
+      repository: { owner: "other", repo: "repo", nameWithOwner: "other/repo" },
+    }),
+    ...["octo", "other"].map((owner, i) =>
+      makePr(100 + i, owner + " snoozed", "review", {
+        repository: { owner, repo: "repo", nameWithOwner: owner + "/repo" },
+        snoozedUntil: new Date(Date.now() + 86400000).toISOString(),
+      }),
+    ),
+  ];
+  const mount = async (url: string) => {
+    const root = createRootRoute();
+    const route = createRoute({
+      getParentRoute: () => root,
+      path: "/pull-requests",
+      validateSearch: parsePrQueueSearch,
+      component: () => {
+        const search = route.useSearch();
+        const navigate = route.useNavigate();
+        return (
+          <PrQueueView
+            search={search}
+            onSearchChange={(next, options) => {
+              void navigate({ search: next, replace: options?.replace ?? false });
+            }}
+            onOpenThread={openThread}
+            onOpenSettings={openSettings}
+          />
+        );
+      },
+    });
+    const router = createRouter({
+      parseSearch: parseAppSearch,
+      routeTree: root.addChildren([route]),
+      history: createMemoryHistory({ initialEntries: [url] }),
+    });
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    active = await render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    return router;
+  };
+  await page.viewport(600, 900);
+  const router = await mount("/pull-requests");
+  await expect.element(row("Other organization")).toBeVisible();
+  await page.getByRole("button", { name: "Filter pull requests" }).click();
+  await page.getByRole("combobox", { name: "Organization", exact: true }).click();
+  await page.getByRole("option", { name: "octo", exact: true }).click();
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(page.getByRole("button", { name: "Remove organization filter" }))
+    .toBeVisible();
+  await expect.element(row("Other organization")).not.toBeInTheDocument();
+  await expect.element(row("Alpha review")).toBeVisible();
+  expect(router.state.location.search).toMatchObject({ org: "octo" });
+  expect(api.listPullRequests.mock.calls.some(([input]) => input.owner === "octo")).toBe(true);
+  await page.getByRole("button", { name: "Snoozed", exact: true }).click();
+  await expect
+    .poll(() => router.state.location.search)
+    .toMatchObject({ org: "octo", status: "snoozed" });
+  await expect.element(row("octo snoozed")).toBeVisible();
+  await expect.element(row("other snoozed")).not.toBeInTheDocument();
+  router.history.back();
+  await expect.poll(() => router.state.location.search).toEqual({ org: "octo" });
+  router.history.forward();
+  await expect
+    .poll(() => router.state.location.search)
+    .toMatchObject({ org: "octo", status: "snoozed" });
+  const url = router.state.location.href;
+  await active!.unmount();
+  const reloaded = await mount(url);
+  await expect.element(row("octo snoozed")).toBeVisible();
+  await expect.element(row("other snoozed")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Remove organization filter" }))
+    .toBeVisible();
+  await page.getByRole("combobox", { name: "Search pull requests" }).fill("snoozed");
+  await expect.poll(() => reloaded.state.location.search).toMatchObject({ q: "snoozed" });
+  await page.getByRole("button", { name: "Filter pull requests" }).click();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await expect
+    .poll(() => reloaded.state.location.search)
+    .toEqual({ q: "snoozed", status: "snoozed" });
+  await expect.element(row("octo snoozed")).toBeVisible();
+  await expect.element(row("other snoozed")).toBeVisible();
+  await expect
+    .element(page.getByRole("combobox", { name: "Search pull requests" }))
+    .toHaveValue("snoozed");
+  await active!.unmount();
+  for (const owner of ["true", "123", "null", "1e3"]) {
+    const direct = await mount("/pull-requests?org=" + owner);
+    await expect.poll(() => direct.state.location.search).toEqual({ org: owner });
+    await expect
+      .element(page.getByRole("button", { name: "Remove organization filter" }))
+      .toBeVisible();
+    await active!.unmount();
+  }
+  await mount("/pull-requests?org=OCTO");
+  await page.getByRole("button", { name: "Filter pull requests" }).click();
+  await page.getByRole("combobox", { name: "Organization", exact: true }).click();
+  await expect
+    .element(page.getByRole("option", { name: "octo", exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+});
 
 beforeEach(() => {
   vi.clearAllMocks();

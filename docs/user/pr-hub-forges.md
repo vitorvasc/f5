@@ -64,13 +64,19 @@ The search field accepts qualifiers such as
 `author:me draft:false review:approved status:success label:"needs design" -label:bug`, and
 suggests qualifiers and their values as you type.
 Use `repo:owner/name`, or `repo:name` alone, to keep one repository.
+Use `org:acme` to keep repositories owned by Acme, or `-org:acme` to exclude them.
+Owner matching ignores case and requires the full owner or forge namespace:
+`org:group/subgroup` does not match `group`. Quote namespaces containing spaces,
+for example `org:"acme/Customer Payments"`. Personal owners work too.
+Organization choices cover Active, Snoozed, Ignored and Closed, including owners absent
+from the active-only Repository shortlist.
 Repeat `label:` qualifiers to require all of them; comma-separated names match either label.
 Prefix a supported qualifier with `-` to exclude matches. Unknown qualifiers remain search
 text; unquoted words can match in any order, and quoted phrases stay together.
 
 - Paste a pull request link into the search field and press <kbd>Enter</kbd> to open it, even
   if it is not in your queue. **Track a pull request by URL** in the **⋯** menu does the same.
-- **Filter** narrows the queue by repository, author, label, checks, review decision or draft
+- **Filter** narrows the queue by repository, organization, author, label, checks, review decision or draft
   status. Each active filter shows as a chip you can remove.
 - **Active**, **Snoozed**, **Ignored** and **Closed** switch between the queue and the pull
   requests you set aside or finished.

@@ -14,6 +14,69 @@ import {
 } from "./prQueueSearch";
 
 describe("parsePrQueueSearch", () => {
+  it("skips oversized values before limiting completion results", () => {
+    const owners = [
+      ...Array.from({ length: 10 }, (_, i) => String(i) + "x".repeat(200)),
+      ...Array.from({ length: 10 }, (_, i) => "owner" + i),
+    ];
+    expect(
+      prQueueSuggestions("x".repeat(300) + " org:", {
+        owners,
+        repositories: [],
+        authors: [],
+        labels: [],
+      }).map((suggestion) => suggestion.label),
+    ).toEqual(Array.from({ length: 8 }, (_, i) => "org:owner" + i));
+  });
+  it("validates organizations and preserves a full query independently in list and badge requests", () => {
+    expect(parsePrQueueSearch({ org: " Acme " })).toEqual({ org: "Acme" });
+    for (const org of [" ", "x".repeat(201), 42]) expect(parsePrQueueSearch({ org })).toEqual({});
+    const q = "x".repeat(490) + " -org:else";
+    expect(q).toHaveLength(500);
+    const search = parsePrQueueSearch({ q, org: "Acme", status: "ignored" });
+    expect(prQueueIsFiltered({ org: "Acme" })).toBe(true);
+    expect(prQueueListInput(search)).toMatchObject({
+      query: q,
+      owner: "Acme",
+      visibility: "ignored",
+    });
+    expect(prQueueFilters(search)).toEqual({ q, org: "Acme" });
+    const views = normalizePrSavedViews([{ id: "a", name: "Acme", query: { org: " Acme " } }]);
+    expect(prSavedViewSearch({}, views[0]!)).toEqual({ org: "Acme", saved: "a" });
+    expect(prActiveSavedView({ org: "Acme", saved: "a" }, views)?.id).toBe("a");
+    expect(
+      prSavedQueries([{ id: "full", name: "Full", query: { q, org: "Acme" } }])[0],
+    ).toMatchObject({ query: q, owner: "Acme" });
+    expect(
+      normalizePrSavedViews([{ id: "a", name: "Bad", query: { org: "x".repeat(201) } }]),
+    ).toEqual([]);
+    expect(prSavedQueries([{ id: "a", name: "Bad", query: { org: "x".repeat(201) } }])).toEqual([]);
+    expect(
+      normalizePrSavedViews([
+        { id: "a", name: "Mixed", query: { org: "x".repeat(201), repo: "a/b" } },
+      ])[0]?.query,
+    ).toEqual({ repo: "a/b" });
+  });
+
+  it("completes organizations with negation, quoting and a whole-query length budget", () => {
+    expect(prQueueSuggestions("or", undefined)[0]?.label).toBe("org:");
+    expect(prQueueSuggestions("org:", undefined)).toEqual([]);
+    const facets = {
+      owners: ["Acme/Customer Payments", "other"],
+      repositories: [],
+      authors: [],
+      labels: [],
+    };
+    expect(prQueueSuggestions("-org:AC", facets)[0]?.text).toBe('-org:"Acme/Customer Payments" ');
+    const prefix = "x".repeat(489) + " ";
+    const suggestion = prQueueSuggestions(prefix + "org:o", facets)[0]!;
+    expect(suggestion.text).toHaveLength(500);
+    expect(prQueueListInput(parsePrQueueSearch({ q: suggestion.text })).query).toBe(
+      suggestion.text.trim(),
+    );
+    expect(prQueueSuggestions("x" + prefix + "org:o", facets)).toEqual([]);
+    expect(prQueueSuggestions("x".repeat(497) + " or", undefined)).toEqual([]);
+  });
   it("keeps what it knows and drops everything else", () => {
     expect(
       parsePrQueueSearch({
